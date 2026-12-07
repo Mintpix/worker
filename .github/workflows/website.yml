@@ -1,0 +1,315 @@
+name: website
+
+on:
+  repository_dispatch:
+    types: [website]
+  workflow_dispatch:
+
+run-name: ${{ case(github.event_name == 'repository_dispatch', format('content-sync {0}', github.event.client_payload.dispatch_id), format('website {0}', github.run_number)) }}
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: website-pages-production
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Refuse to run outside the production branch
+        id: branch-guard
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/master" ]; then
+            echo "::error::website.yml only deploys from refs/heads/master (got $REF); refusing to continue" >&2
+            exit 1
+          fi
+
+      - name: Validate the dispatch payload
+        id: validate-dispatch
+        if: github.event_name == 'repository_dispatch'
+        env:
+          DISPATCH_ID: ${{ github.event.client_payload.dispatch_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DISPATCH_ID" =~ ^dsp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]]; then
+            echo "::error::repository_dispatch is missing a well-formed dispatch_id" >&2
+            exit 1
+          fi
+
+      - name: Checkout private website source
+        id: checkout-source
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.WEBSITE_REPO }}
+          ref: master
+          token: ${{ secrets.SOURCE_PAT }}
+          path: website-source
+          persist-credentials: false
+
+      - name: Set up Bun
+        id: setup-bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+
+      # 钉死 Node：bundle 只验收过 v24.22.2 构建与运行，runner 预装版本不作数。
+      - name: Pin Node for the pinned CLI bundle
+        id: setup-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.2'
+
+      # 内容拉取的全部准备在凭据可见之前完成：闭包安装、manifest 校验、
+      # LevelDB 探针。任何一步失败即停，无联网回退。动态端口设计后不再有
+      # unshare 隔离：拉取只走真实 SSH 隧道。
+      - name: Prepare the pinned LiveSync CLI runtime
+        id: prepare-livesync-cli
+        working-directory: website-source/worker-ci
+        run: |
+          set -euo pipefail
+          bun tooling/prepare-livesync-cli.ts
+
+      - name: Load encrypted secrets
+        id: secrets
+        working-directory: website-source/worker-ci
+        env:
+          SOPS_AGE_KEY: ${{ secrets.WEBSITE_SEC_KEY }}
+        run: |
+          set -euo pipefail
+          bun tooling/load-secrets.ts
+
+      - name: Pull and decrypt the published content
+        id: pull-content
+        env:
+          BLOG_VAULT_DIR: ${{ runner.temp }}/published-vault
+          PASSWD: ${{ steps.secrets.outputs.PASSWD }}
+          SETUP_URI: ${{ steps.secrets.outputs.SETUP_URI }}
+          NAS_IP4P_DOMAIN: ${{ steps.secrets.outputs.NAS_IP4P_DOMAIN }}
+          NAS_COUCHDB_TARGET: ${{ steps.secrets.outputs.NAS_COUCHDB_TARGET }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_USER: ${{ secrets.NAS_SSH_USER }}
+          LIVESYNC_FIXED_NODE_ID: ${{ vars.LIVESYNC_FIXED_NODE_ID }}
+          CONTENT_PULL_VERIFIED: ${{ vars.CONTENT_PULL_VERIFIED }}
+        working-directory: website-source/worker-ci
+        run: |
+          set -euo pipefail
+          bun tooling/pull-content.ts
+
+      - name: Pin UTC build day
+        id: day
+        run: |
+          set -euo pipefail
+          echo "value=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve site project directory
+        id: site
+        run: |
+          set -euo pipefail
+          root=website-source
+          if [ -f "$root/web/bun.lock" ] && [ -f "$root/bun.lock" ]; then
+            echo "::error::Both legacy and web/ layouts have a bun.lock; refusing to guess"
+            exit 1
+          elif [ -f "$root/web/bun.lock" ]; then
+            echo "dir=$root/web" >> "$GITHUB_OUTPUT"
+          elif [ -f "$root/bun.lock" ]; then
+            echo "dir=$root" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::No bun.lock found in either layout (expected web/bun.lock)"
+            exit 1
+          fi
+
+      - name: Install, build and test
+        id: build
+        working-directory: ${{ steps.site.outputs.dir }}
+        env:
+          BLOG_BUILD_DAY: ${{ steps.day.outputs.value }}
+          BLOG_VAULT_DIR: ${{ runner.temp }}/published-vault
+          SITE_URL: ${{ steps.secrets.outputs.SITE_URL }}
+          NAS_CONNECT_HOST: ${{ steps.secrets.outputs.NAS_CONNECT_HOST }}
+          NAS_IP4P_HOST: ${{ steps.secrets.outputs.NAS_IP4P_HOST }}
+          # 身份指向的站点信息全部由 SOPS 注入；缺省时构建出占位符站点，不报错。
+          BLOG_TITLE: ${{ steps.secrets.outputs.BLOG_TITLE }}
+          BLOG_SUBTITLE: ${{ steps.secrets.outputs.BLOG_SUBTITLE }}
+          BLOG_DESCRIPTION: ${{ steps.secrets.outputs.BLOG_DESCRIPTION }}
+          BLOG_AUTHOR: ${{ steps.secrets.outputs.BLOG_AUTHOR }}
+          BLOG_AVATAR: ${{ steps.secrets.outputs.BLOG_AVATAR }}
+          BLOG_SOCIALS: ${{ steps.secrets.outputs.BLOG_SOCIALS }}
+          # 拒收报告的私密回传通道：runner.temp 只在本次运行内存活，内容不进公开日志。
+          BLOG_VAULT_REPORT_PATH: ${{ runner.temp }}/vault-report.json
+        run: |
+          set -euo pipefail
+          test -f bun.lock || {
+            echo "::error::bun.lock is required; the website source must be installed with Bun."
+            exit 1
+          }
+          run_logged() {
+            "$@" >/dev/null 2>&1
+          }
+          if ! run_logged bun install --frozen-lockfile; then
+            echo "::error::site dependency installation failed; detailed output withheld" >&2
+            exit 1
+          fi
+          if ! posts="$(bun tooling/declare-posts.ts 2>/dev/null)"; then
+            echo "::error::published post declaration failed; detailed output withheld" >&2
+            exit 1
+          fi
+          export BLOG_EXPECTED_POSTS="$posts"
+          # Production must never publish a /nas/ page with empty injected hosts:
+          # local builds tolerate them for tests, a silent empty deploy does not.
+          if [ -z "$NAS_CONNECT_HOST" ] || [ -z "$NAS_IP4P_HOST" ]; then
+            echo "::error::NAS_CONNECT_HOST/NAS_IP4P_HOST must be non-empty for production deploys (check worker-ci secrets keys)" >&2
+            exit 1
+          fi
+          if ! run_logged bun run build; then
+            echo "::error::site build failed; detailed output withheld" >&2
+            exit 1
+          fi
+          if ! run_logged bun run test; then
+            echo "::error::site tests failed; detailed output withheld" >&2
+            exit 1
+          fi
+          echo "Site build and tests passed."
+
+      - name: Verify build output
+        id: verify-output
+        working-directory: ${{ steps.site.outputs.dir }}
+        run: |
+          set -euo pipefail
+          test -f dist/index.html || {
+            echo "::error::Expected dist/index.html after build"
+            exit 1
+          }
+          test -f dist/404.html || {
+            echo "::error::Expected dist/404.html after build"
+            exit 1
+          }
+          if [ -d dist/posts ] && find dist/posts -name 'index.html' | grep -q .; then
+            test -d dist/pagefind || {
+              echo "::error::Expected Pagefind index in dist"
+              exit 1
+            }
+          fi
+          if find dist -name '*.md' -o -name '*.map' | grep -q .; then
+            echo "::error::Build output contains sources or source maps"
+            exit 1
+          fi
+          echo "Verified dist/ for Pages."
+
+      - name: Deploy to Cloudflare Pages
+        id: deploy
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ steps.secrets.outputs.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ steps.secrets.outputs.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: ${{ steps.site.outputs.dir }}
+          packageManager: bun
+          quiet: true
+          command: pages deploy dist --project-name=${{ steps.secrets.outputs.WEBSITE_PAGES_PROJECT }} --branch=master
+
+      - name: Confirm the production deployment
+        id: confirm-production
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ steps.secrets.outputs.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ steps.secrets.outputs.CLOUDFLARE_ACCOUNT_ID }}
+          PROJECT_NAME: ${{ steps.secrets.outputs.WEBSITE_PAGES_PROJECT }}
+          DEPLOYMENT_ID: ${{ steps.deploy.outputs.pages-deployment-id }}
+          DEPLOYMENT_ENVIRONMENT: ${{ steps.deploy.outputs.pages-environment }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOYMENT_ID" ]; then
+            echo "::error::The deploy step did not report a Pages deployment id" >&2
+            exit 1
+          fi
+          if [ "$DEPLOYMENT_ENVIRONMENT" != "production" ]; then
+            echo "::error::The deployment was not a production deployment" >&2
+            exit 1
+          fi
+          query() {
+            curl -fsS --max-time 30 2>/dev/null \
+              -K <(printf 'header = "Authorization: Bearer %s"\n' "$CLOUDFLARE_API_TOKEN") \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PROJECT_NAME/deployments/$DEPLOYMENT_ID"
+          }
+          deadline=$((SECONDS + ${CONFIRM_DEADLINE_SECONDS:-120}))
+          until result="$(query)"; do
+            [ "$SECONDS" -lt "$deadline" ] || {
+              echo "::error::Could not retrieve the deployment for verification" >&2
+              exit 1
+            }
+            sleep 2
+          done
+          jq -e --arg project "$PROJECT_NAME" --arg id "$DEPLOYMENT_ID" '
+            .success == true and
+            .result.id == $id and
+            .result.project_name == $project and
+            .result.environment == "production" and
+            .result.is_skipped == false and
+            .result.latest_stage.name == "deploy" and
+            .result.latest_stage.status == "success"
+          ' <<<"$result" >/dev/null 2>&1 || {
+            echo "::error::Deployment did not reach a verified production success" >&2
+            exit 1
+          }
+          echo "Verified production deployment."
+
+      - name: Report the publish outcome
+        id: report-outcome
+        if: >-
+          !cancelled()
+          && github.event_name == 'repository_dispatch'
+          && github.ref == 'refs/heads/master'
+          && steps.validate-dispatch.outcome == 'success'
+          && steps.secrets.outcome == 'success'
+        continue-on-error: true
+        working-directory: website-source/worker-ci
+        env:
+          CONFIRM_OUTCOME: ${{ steps.confirm-production.outcome }}
+          PUBLISH_STEP_FAILED: ${{
+            steps.branch-guard.outcome == 'failure'
+            || steps.validate-dispatch.outcome == 'failure'
+            || steps.checkout-source.outcome == 'failure'
+            || steps.setup-bun.outcome == 'failure'
+            || steps.secrets.outcome == 'failure'
+            || steps.pull-content.outcome == 'failure'
+            || steps.day.outcome == 'failure'
+            || steps.site.outcome == 'failure'
+            || steps.build.outcome == 'failure'
+            || steps.verify-output.outcome == 'failure'
+            || steps.deploy.outcome == 'failure'
+            || steps.confirm-production.outcome == 'failure'
+            }}
+          RUN_DISPLAY_TITLE: content-sync ${{ github.event.client_payload.dispatch_id }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_WORKFLOW_PATH: .github/workflows/website.yml
+          RUN_EVENT: ${{ github.event_name }}
+          RUN_BRANCH: ${{ github.ref_name }}
+          RUN_HEAD_REPO: ${{ github.repository }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_USER: ${{ secrets.NAS_SSH_USER }}
+          NAS_IP4P_DOMAIN: ${{ steps.secrets.outputs.NAS_IP4P_DOMAIN }}
+          NAS_COUCHDB_TARGET: ${{ steps.secrets.outputs.NAS_COUCHDB_TARGET }}
+          VAULT_REPORT_PATH: ${{ runner.temp }}/vault-report.json
+        run: |
+          set -euo pipefail
+          bun tooling/deliver-receipt.ts
+
+      # 只有发送端真的收到持久 ACK 才会写下 receipt-ack，这里才可能成功。
+      # 名称固定：仓外清理器只按这个 attempt 的这一步判断发布记录是否可删。
+      - name: Record the receipt acknowledgement
+        id: receipt-ack
+        if: >-
+          !cancelled()
+          && steps.report-outcome.outcome == 'success'
+          && steps.report-outcome.outputs.receipt-ack == 'applied'
+        run: |
+          set -euo pipefail
+          echo "The sidecar persisted the receipt for this attempt."

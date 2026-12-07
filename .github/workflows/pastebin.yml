@@ -1,0 +1,85 @@
+name: pastebin
+
+on:
+  workflow_dispatch:
+
+run-name: pastebin ${{ github.run_number }}
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: pastebin-worker-upload
+  cancel-in-progress: false
+
+jobs:
+  prepare-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Refuse to run outside the production branch
+        id: branch-guard
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != "refs/heads/master" ]; then
+            echo "::error::pastebin.yml only deploys from refs/heads/master (got $REF); refusing to continue" >&2
+            exit 1
+          fi
+
+      - name: Checkout private website source
+        id: checkout-source
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.WEBSITE_REPO }}
+          ref: master
+          token: ${{ secrets.SOURCE_PAT }}
+          path: website-source
+          persist-credentials: false
+
+      - name: Set up Bun
+        id: setup-bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+
+      - name: Set up Node for wrangler
+        id: setup-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.2'
+
+      # 无密钥阶段：补丁树回放与合成验证。输出全部落在工作目录内的日志文件，
+      # 私有源码行不进公开 CI 日志。工作目录走确定路径交接，不解析 stdout。
+      - name: Prepare and verify the patch tree
+        id: prepare
+        working-directory: website-source
+        env:
+          PB_WORK_DIR: ${{ runner.temp }}/pastebin-work
+        run: |
+          set -euo pipefail
+          bun pastebin/prepare.ts
+
+      - name: Load encrypted secrets
+        id: secrets
+        working-directory: website-source/worker-ci
+        env:
+          SOPS_AGE_KEY: ${{ secrets.WEBSITE_SEC_KEY }}
+        run: |
+          set -euo pipefail
+          bun tooling/load-secrets.ts
+
+      # 解密、校验、渲染生产配置、重建与原子上传全部在私有脚本内完成。
+      # 本 workflow 不出现任何私有键名，也不经 step outputs 传递私有值。
+      # 上传产物是零流量版本；切流、路由、验收、解绑全是维护窗口的手动操作。
+      - name: Rebuild with production config and upload an undeployed version
+        id: upload
+        working-directory: website-source/worker-ci
+        env:
+          SOPS_AGE_KEY: ${{ secrets.WEBSITE_SEC_KEY }}
+          PB_SRC_DIR: ${{ runner.temp }}/pastebin-work/src
+        run: |
+          set -euo pipefail
+          bun tooling/upload-pastebin.ts
